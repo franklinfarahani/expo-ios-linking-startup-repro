@@ -20,8 +20,10 @@ def check_gap(state, fixed):
     order = ['initial snapshot null', 'subscription held', f'native RN notification {GAP}',
              'subscription installed']
     positions = [events.index(event) for event in order]
-    if positions != sorted(positions):
+    if max(positions[:2]) >= positions[2] or positions[2] >= positions[3]:
         raise ValueError(f'Unexpected event order: {events}')
+    if fixed and events.index(f'Router callback {GAP}') < positions[2]:
+        raise ValueError(f'Callback preceded the native receipt: {events}')
     print('\n'.join(events), flush=True)
 
 
