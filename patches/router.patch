@@ -1,0 +1,42 @@
+diff --git a/build/link/linking.js b/build/link/linking.js
+--- a/build/link/linking.js
++++ b/build/link/linking.js
+@@ -103,6 +103,7 @@
+     if (_reactnative().Platform.OS === 'ios') {
+         // Use the new Expo API for iOS. This has better support for App Clips and handoff.
+         const url = _expolinking().getLinkingURL();
++        globalThis.__linkingRaceGate.snapshot(url);
+         return parseExpoGoUrlFromListener(url) ?? // The path will be nullish in bare apps when the app is launched from the home screen.
+         // TODO(EvanBacon): define some policy around notifications.
+         getRootURL();
+@@ -143,12 +144,13 @@
+     return url;
+ }
+ function subscribe(nativeLinking, redirects) {
+-    return (listener)=>{
++    const install = (listener)=>{
+         let callback;
+         const legacySubscription = nativeLinking?.legacy_subscribe?.(listener);
+         if (isExpoGo) {
+             // This extra work is only done in the Expo Go app.
+             callback = async ({ url })=>{
++                globalThis.__linkingRaceGate.delivered(url);
+                 let href = parseExpoGoUrlFromListener(url);
+                 href = (0, _getRoutesRedirects.applyRedirects)(href, redirects);
+                 if (href && nativeLinking?.redirectSystemPath) {
+@@ -163,6 +165,7 @@
+             };
+         } else {
+             callback = async ({ url })=>{
++                globalThis.__linkingRaceGate.delivered(url);
+                 let href = (0, _getRoutesRedirects.applyRedirects)(url, redirects);
+                 if (href && nativeLinking?.redirectSystemPath) {
+                     href = await nativeLinking.redirectSystemPath({
+@@ -182,6 +185,7 @@
+             legacySubscription?.();
+         };
+     };
++    return (listener) => globalThis.__linkingRaceGate.subscribe(() => install(listener));
+ }
+ 
+ //# sourceMappingURL=linking.js.map

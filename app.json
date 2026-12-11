@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "name": "Linking Race",
+    "slug": "expo-ios-linking-startup-repro",
+    "version": "1.0.0",
+    "scheme": "linking-race",
+    "userInterfaceStyle": "light",
+    "plugins": ["expo-router"],
+    "ios": { "bundleIdentifier": "org.example.expo-linking-startup-repro", "supportsTablet": true },
+    "android": { "package": "org.example.expo.linkingstartuprepro" }
+  }
+}

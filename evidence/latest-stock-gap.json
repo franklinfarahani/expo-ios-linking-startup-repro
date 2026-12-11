@@ -1,0 +1,15 @@
+{
+  "snapshot": "null",
+  "receipt": "linking-race://target?case=gap",
+  "receiptCount": 1,
+  "subscription": "installed",
+  "route": "/",
+  "deliveries": [],
+  "events": [
+    "initial snapshot null",
+    "subscription held",
+    "route /",
+    "native RN notification linking-race://target?case=gap",
+    "subscription installed"
+  ]
+}

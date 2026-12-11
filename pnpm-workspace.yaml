@@ -1,0 +1,11 @@
+nodeLinker: hoisted
+allowBuilds:
+  esbuild: false
+  '@parcel/watcher': false
+overrides:
+  '@react-native/metro-config': 0.88.2
+  react-dom: 19.3.0
+  react-native-worklets: 0.14.1
+
+patchedDependencies:
+  expo-router@58.0.35: patches/router.patch
