@@ -43,7 +43,15 @@ def wait(report, predicate):
     raise RuntimeError(f'Simulator did not reach the expected state. Last report: {state}')
 
 
-def run(device, fixed):
+def save_report(state, fixed, phase):
+    artifacts = Path('artifacts')
+    artifacts.mkdir(exist_ok=True)
+    path = artifacts / f'{"fixed" if fixed else "stock"}-{phase}.json'
+    path.write_text(json.dumps(state, indent=2) + '\n')
+    print(f'Saved {path}', flush=True)
+
+
+def run(device, fixed, gap_only):
     if device is None:
         groups = json.loads(sim('list', 'devices', 'booted', '-j'))['devices']
         phones = [d['udid'] for runtime, devices in groups.items() if '.iOS-' in runtime for d in devices]
@@ -61,20 +69,28 @@ def run(device, fixed):
     gap = wait(report, lambda s: s['receipt'] == GAP and s['subscription'] == 'installed'
                and (not fixed or s['route'] == '/target'))
     check_gap(gap, fixed)
+    save_report(gap, fixed, 'gap')
+    print(f"Startup: {gap['route']}, {len(gap['deliveries'])} callbacks.", flush=True)
+    if gap_only:
+        return
+
+    print('Opening a later link as a positive control.', flush=True)
     sim('openurl', device, WARM)
     warm = wait(report, lambda s: s['receipt'] == WARM and s['route'] == '/target' and WARM in s['deliveries'])
     if warm['deliveries'] != gap['deliveries'] + [WARM] or warm['receiptCount'] != 2:
         raise ValueError(f'Unexpected warm control: {warm}')
-    print(f"Startup: {gap['route']}, {len(gap['deliveries'])} callbacks. Later link: /target, one new callback.")
+    save_report(warm, fixed, 'warm')
+    print('Later link: /target, one new callback.')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', help='iOS simulator UDID')
     parser.add_argument('--fixed', action='store_true', help='expect the patched result')
+    parser.add_argument('--gap-only', action='store_true', help='stop after the startup gap check')
     parser.add_argument('--trace', type=Path, help='check a saved startup trace without a simulator')
     args = parser.parse_args()
     if args.trace:
         check_gap(json.loads(args.trace.read_text()), args.fixed)
     else:
-        run(args.device, args.fixed)
+        run(args.device, args.fixed, args.gap_only)
