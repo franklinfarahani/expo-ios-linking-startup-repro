@@ -8,4 +8,5 @@ overrides:
   react-native-worklets: 0.14.1
 
 patchedDependencies:
+  expo-linking@58.0.17: patches/linking.patch
   expo-router@58.0.35: patches/router.patch

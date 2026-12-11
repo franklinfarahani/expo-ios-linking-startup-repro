@@ -1,15 +1,43 @@
+diff --git a/build/fork/useLinking.native.js b/build/fork/useLinking.native.js
+index 48152ff..80487ea 100644
+--- a/build/fork/useLinking.native.js
++++ b/build/fork/useLinking.native.js
+@@ -105,10 +105,10 @@ function useLinking(ref, { prefixes, filter, config, getInitialURL = ()=>(0, _ge
+         const listener = (url)=>{
+             const navigation = ref.current;
+             const path = getInitialPath(prefixes, url);
+-            const state = navigation ? getStateFromURL(url) : undefined;
+-            if (navigation && state) {
+-                const rootState = navigation.getRootState();
+-                if (state.routes.some((r)=>!rootState?.routeNames.includes(r.name))) {
++            const state = navigation || require('react-native').Platform.OS === 'ios' ? getStateFromURL(url) : undefined;
++            if (state) {
++                const rootState = navigation?.getRootState();
++                if (navigation && state.routes.some((r)=>!rootState?.routeNames.includes(r.name))) {
+                     return;
+                 }
+                 enqueue({
 diff --git a/build/link/linking.js b/build/link/linking.js
+index 6688146..ec37937 100644
 --- a/build/link/linking.js
 +++ b/build/link/linking.js
-@@ -103,6 +103,7 @@
+@@ -102,7 +102,15 @@ function getInitialURL() {
+     }
      if (_reactnative().Platform.OS === 'ios') {
          // Use the new Expo API for iOS. This has better support for App Clips and handoff.
++        const bufferedUrl = isExpoGo ? undefined : _expolinking().getLinkingURLForSubscription?.();
++        if (bufferedUrl !== undefined) {
++            return bufferedUrl.then((url) => {
++                globalThis.__linkingRaceGate.snapshot(url);
++                return url ?? getRootURL();
++            });
++        }
          const url = _expolinking().getLinkingURL();
 +        globalThis.__linkingRaceGate.snapshot(url);
          return parseExpoGoUrlFromListener(url) ?? // The path will be nullish in bare apps when the app is launched from the home screen.
          // TODO(EvanBacon): define some policy around notifications.
          getRootURL();
-@@ -143,12 +144,13 @@
+@@ -143,12 +151,13 @@ function parseExpoGoUrlFromListener(url) {
      return url;
  }
  function subscribe(nativeLinking, redirects) {
@@ -24,7 +52,7 @@ diff --git a/build/link/linking.js b/build/link/linking.js
                  let href = parseExpoGoUrlFromListener(url);
                  href = (0, _getRoutesRedirects.applyRedirects)(href, redirects);
                  if (href && nativeLinking?.redirectSystemPath) {
-@@ -163,6 +165,7 @@
+@@ -163,6 +172,7 @@ function subscribe(nativeLinking, redirects) {
              };
          } else {
              callback = async ({ url })=>{
@@ -32,7 +60,15 @@ diff --git a/build/link/linking.js b/build/link/linking.js
                  let href = (0, _getRoutesRedirects.applyRedirects)(url, redirects);
                  if (href && nativeLinking?.redirectSystemPath) {
                      href = await nativeLinking.redirectSystemPath({
-@@ -182,6 +185,7 @@
+@@ -175,13 +185,14 @@ function subscribe(nativeLinking, redirects) {
+                 }
+             };
+         }
+-        const subscription = _expolinking().addEventListener('url', callback);
++        const subscription = (_reactnative().Platform.OS === 'ios' && !isExpoGo ? _expolinking().subscribeToLinkingURLs?.(callback) : undefined) ?? _expolinking().addEventListener('url', callback);
+         return ()=>{
+             // https://github.com/facebook/react-native/commit/6d1aca806cee86ad76de771ed3a1cc62982ebcd7
+             subscription?.remove?.();
              legacySubscription?.();
          };
      };

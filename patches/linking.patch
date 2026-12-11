@@ -1,0 +1,402 @@
+diff --git a/build/ExpoLinking.d.ts b/build/ExpoLinking.d.ts
+index d1949f0..ffdf270 100644
+--- a/build/ExpoLinking.d.ts
++++ b/build/ExpoLinking.d.ts
+@@ -1,10 +1,14 @@
+ import { NativeModule } from 'expo-modules-core';
+ type ExpoLinkingModuleEvents = {
+     onURLReceived(url: string): void;
++    onBufferedURLReceived(event: { url: string }): void;
+ };
+ declare class ExpoLinkingNativeModule extends NativeModule<ExpoLinkingModuleEvents> {
+     getLinkingURL(): string | null;
+     clearInitialURL(): void;
++    startLinkingSubscriptionAsync?(): Promise<string | null>;
++    takePendingLinkingURLs?(): string[];
++    stopLinkingSubscription?(): void;
+ }
+ declare const ExpoLinking: ExpoLinkingNativeModule;
+ export default ExpoLinking;
+diff --git a/build/Linking.d.ts b/build/Linking.d.ts
+index 4076dc5..843e068 100644
+--- a/build/Linking.d.ts
++++ b/build/Linking.d.ts
+@@ -39,6 +39,12 @@ export declare function getInitialURL(): Promise<string | null>;
+  * @return The URL string that launched your app, or `null`.
+  */
+ export declare function getLinkingURL(): string | null;
++/** @internal */
++export declare function getLinkingURLForSubscription(): Promise<string | null> | undefined;
++/** @internal */
++export declare function subscribeToLinkingURLs(handler: URLListener): {
++    remove(): void;
++} | undefined;
+ /**
+  * Clears the cached initial URL used to launch the app, subsequent
+  * calls to [`getLinkingURL()`] return `null` until a new deep link is received.
+diff --git a/build/Linking.js b/build/Linking.js
+index 90dfd2f..11a927a 100644
+--- a/build/Linking.js
++++ b/build/Linking.js
+@@ -73,6 +73,63 @@ import { validateURL } from './validateURL';
+  */ export function getLinkingURL() {
+     return ExpoLinking.getLinkingURL();
+ }
++let linkingSubscription;
++let linkingSubscriptionTeardown;
++function startLinkingSubscription() {
++    if (Platform.OS !== 'ios' || !ExpoLinking.startLinkingSubscriptionAsync || !ExpoLinking.takePendingLinkingURLs || !ExpoLinking.stopLinkingSubscription) {
++        return undefined;
++    }
++    linkingSubscription ??= linkingSubscriptionTeardown ? linkingSubscriptionTeardown.then(()=>ExpoLinking.startLinkingSubscriptionAsync()) : ExpoLinking.startLinkingSubscriptionAsync();
++    return linkingSubscription;
++}
++/** @internal */ export function getLinkingURLForSubscription() {
++    return startLinkingSubscription();
++}
++/** @internal */ export function subscribeToLinkingURLs(handler) {
++    const initial = startLinkingSubscription();
++    if (!initial) {
++        return undefined;
++    }
++    let ready = false;
++    let removed = false;
++    const drain = ()=>{
++        if (ready && !removed) {
++            for (const url of ExpoLinking.takePendingLinkingURLs()){
++                handler({
++                    url
++                });
++            }
++        }
++    };
++    const subscription = ExpoLinking.addListener('onBufferedURLReceived', drain);
++    initial.then(()=>{
++        ready = true;
++        drain();
++    }, ()=>{});
++    return {
++        remove () {
++            if (removed) {
++                return;
++            }
++            removed = true;
++            subscription.remove();
++            linkingSubscription = undefined;
++            if (ready) {
++                ExpoLinking.stopLinkingSubscription();
++            } else {
++                // If registration is removed before the main-actor snapshot finishes, stop
++                // it before a subsequent subscriber can start a new native session.
++                const teardown = initial.then(()=>ExpoLinking.stopLinkingSubscription(), ()=>{});
++                linkingSubscriptionTeardown = teardown;
++                teardown.then(()=>{
++                    if (linkingSubscriptionTeardown === teardown) {
++                        linkingSubscriptionTeardown = undefined;
++                    }
++                });
++            }
++        }
++    };
++}
+ /**
+  * Clears the cached initial URL used to launch the app, subsequent
+  * calls to [`getLinkingURL()`] return `null` until a new deep link is received.
+diff --git a/build/Linking.server.d.ts b/build/Linking.server.d.ts
+index b9b9dd2..0793023 100644
+--- a/build/Linking.server.d.ts
++++ b/build/Linking.server.d.ts
+@@ -7,6 +7,10 @@ export declare function sendIntent(action: string, extras?: SendIntentExtras[]):
+ export declare function openSettings(): Promise<void>;
+ export declare function getInitialURL(): Promise<string | null>;
+ export declare function getLinkingURL(): string;
++/** @internal */
++export declare function getLinkingURLForSubscription(): undefined;
++/** @internal */
++export declare function subscribeToLinkingURLs(handler: URLListener): undefined;
+ export declare function clearInitialURL(): void;
+ export declare function openURL(url: string): Promise<true>;
+ export declare function canOpenURL(): Promise<boolean>;
+diff --git a/build/Linking.server.js b/build/Linking.server.js
+index f8d780e..327bfc4 100644
+--- a/build/Linking.server.js
++++ b/build/Linking.server.js
+@@ -24,6 +24,12 @@ export async function getInitialURL() {
+ export function getLinkingURL() {
+     return '';
+ }
++/** @internal */ export function getLinkingURLForSubscription() {
++    return undefined;
++}
++/** @internal */ export function subscribeToLinkingURLs(handler) {
++    return undefined;
++}
+ export function clearInitialURL() {}
+ export async function openURL(url) {
+     return true;
+diff --git a/ios/ExpoLinkingModule.swift b/ios/ExpoLinkingModule.swift
+index 735ea7a..f797b84 100644
+--- a/ios/ExpoLinkingModule.swift
++++ b/ios/ExpoLinkingModule.swift
+@@ -4,10 +4,13 @@ let onURLReceived = "onURLReceived"
+ public let onURLReceivedNotification = Notification.Name(onURLReceived)
+ 
+ public class ExpoLinkingModule: Module {
++  private let subscriptionLock = NSLock()
++  private var linkingSubscription: LinkingURLSubscription?
++
+   public func definition() -> ModuleDefinition {
+     Name("ExpoLinking")
+ 
+-    Events(onURLReceived)
++    Events(onURLReceived, "onBufferedURLReceived")
+ 
+     OnStartObserving(onURLReceived) {
+       NotificationCenter.default.addObserver(
+@@ -27,6 +30,35 @@ public class ExpoLinkingModule: Module {
+       return ExpoLinkingRegistry.shared.initialURL?.absoluteString
+     }
+ 
++    AsyncFunction("startLinkingSubscriptionAsync") { () -> String? in
++      MainActor.assumeIsolated { [self] in
++        self.subscriptionLock.withLock {
++          if let subscription = self.linkingSubscription {
++            return subscription.initialURL?.absoluteString
++          }
++          let subscription = LinkingURLSubscription(initialURL: ExpoLinkingRegistry.shared.initialURL) { [weak self] url in
++            self?.sendEvent("onBufferedURLReceived", ["url": url])
++          }
++          self.linkingSubscription = subscription
++          return subscription.initialURL?.absoluteString
++        }
++      }
++    }.runOnQueue(.main)
++
++    Function("takePendingLinkingURLs") {
++      let subscription = self.subscriptionLock.withLock { self.linkingSubscription }
++      return subscription?.takePendingURLs() ?? []
++    }
++
++    Function("stopLinkingSubscription") {
++      let subscription = self.subscriptionLock.withLock {
++        let subscription = self.linkingSubscription
++        self.linkingSubscription = nil
++        return subscription
++      }
++      withExtendedLifetime(subscription) {}
++    }
++
+     Function("clearInitialURL") {
+       ExpoLinkingRegistry.shared.initialURL = nil
+     }
+diff --git a/ios/ExpoLinkingRegistry.swift b/ios/ExpoLinkingRegistry.swift
+index 1583dc4..3baa2d9 100644
+--- a/ios/ExpoLinkingRegistry.swift
++++ b/ios/ExpoLinkingRegistry.swift
+@@ -4,9 +4,16 @@ typealias OnURLReceivedCallback = (URL) -> Void
+ 
+ public let clearInitialURLNotification = Notification.Name("ExpoLinkingClearInitialURL")
+ 
+-class ExpoLinkingRegistry: NSObject {
++class ExpoLinkingRegistry: NSObject, @unchecked Sendable {
+   static let shared = ExpoLinkingRegistry()
+-  var initialURL: URL?
++
++  private let lock = NSLock()
++  private var cachedInitialURL: URL?
++
++  var initialURL: URL? {
++    get { lock.withLock { cachedInitialURL } }
++    set { lock.withLock { cachedInitialURL = newValue } }
++  }
+ 
+   private override init() {
+     super.init()
+diff --git a/ios/LinkingURLSubscription.swift b/ios/LinkingURLSubscription.swift
+new file mode 100644
+index 0000000..c91fb0b
+--- /dev/null
++++ b/ios/LinkingURLSubscription.swift
+@@ -0,0 +1,56 @@
++import Foundation
++
++// The same notification that RCTLinkingManager observes for its "url" events.
++let reactNativeURLNotification = Notification.Name("RCTOpenURLNotification")
++
++/// Buffers React Native URL notifications for one runtime until JavaScript drains them.
++final class LinkingURLSubscription: NSObject, @unchecked Sendable {
++  let initialURL: URL?
++  private let notificationCenter: NotificationCenter
++  private let onReceive: (String) -> Void
++  private let lock = NSLock()
++  private var pendingURLs: [String] = []
++
++  // UIKit delivers links on the main actor. Take the snapshot and install the observer
++  // in one main-actor turn, so a delivery cannot be split between the two operations.
++  @MainActor
++  init(
++    initialURL: URL?,
++    notificationCenter: NotificationCenter = .default,
++    onReceive: @escaping (String) -> Void
++  ) {
++    self.initialURL = initialURL
++    self.notificationCenter = notificationCenter
++    self.onReceive = onReceive
++    super.init()
++    notificationCenter.addObserver(
++      self,
++      selector: #selector(receiveURL),
++      name: reactNativeURLNotification,
++      object: nil
++    )
++  }
++
++  deinit {
++    notificationCenter.removeObserver(self)
++  }
++
++  @objc
++  private func receiveURL(_ notification: Notification) {
++    guard let url = notification.userInfo?["url"] as? String else {
++      return
++    }
++    lock.withLock {
++      pendingURLs.append(url)
++    }
++    onReceive(url)
++  }
++
++  func takePendingURLs() -> [String] {
++    lock.withLock {
++      let urls = pendingURLs
++      pendingURLs.removeAll()
++      return urls
++    }
++  }
++}
+diff --git a/src/ExpoLinking.ts b/src/ExpoLinking.ts
+index 3c77c40..2538bc6 100644
+--- a/src/ExpoLinking.ts
++++ b/src/ExpoLinking.ts
+@@ -2,11 +2,15 @@ import { requireNativeModule, NativeModule } from 'expo-modules-core';
+ 
+ type ExpoLinkingModuleEvents = {
+   onURLReceived(url: string): void;
++  onBufferedURLReceived(event: { url: string }): void;
+ };
+ 
+ declare class ExpoLinkingNativeModule extends NativeModule<ExpoLinkingModuleEvents> {
+   getLinkingURL(): string | null;
+   clearInitialURL(): void;
++  startLinkingSubscriptionAsync?(): Promise<string | null>;
++  takePendingLinkingURLs?(): string[];
++  stopLinkingSubscription?(): void;
+ }
+ 
+ const ExpoLinking = requireNativeModule<ExpoLinkingNativeModule>('ExpoLinking');
+diff --git a/src/Linking.server.ts b/src/Linking.server.ts
+index 99f5237..8bab520 100644
+--- a/src/Linking.server.ts
++++ b/src/Linking.server.ts
+@@ -31,6 +31,16 @@ export function getLinkingURL() {
+   return '';
+ }
+ 
++/** @internal */
++export function getLinkingURLForSubscription(): undefined {
++  return undefined;
++}
++
++/** @internal */
++export function subscribeToLinkingURLs(handler: URLListener): undefined {
++  return undefined;
++}
++
+ export function clearInitialURL(): void {}
+ 
+ export async function openURL(url: string): Promise<true> {
+diff --git a/src/Linking.ts b/src/Linking.ts
+index f45f073..091a0a7 100644
+--- a/src/Linking.ts
++++ b/src/Linking.ts
+@@ -90,6 +90,80 @@ export function getLinkingURL(): string | null {
+   return ExpoLinking.getLinkingURL();
+ }
+ 
++let linkingSubscription: Promise<string | null> | undefined;
++let linkingSubscriptionTeardown: Promise<void> | undefined;
++
++function startLinkingSubscription(): Promise<string | null> | undefined {
++  if (
++    Platform.OS !== 'ios' ||
++    !ExpoLinking.startLinkingSubscriptionAsync ||
++    !ExpoLinking.takePendingLinkingURLs ||
++    !ExpoLinking.stopLinkingSubscription
++  ) {
++    return undefined;
++  }
++  linkingSubscription ??= linkingSubscriptionTeardown
++    ? linkingSubscriptionTeardown.then(() => ExpoLinking.startLinkingSubscriptionAsync!())
++    : ExpoLinking.startLinkingSubscriptionAsync();
++  return linkingSubscription;
++}
++
++/** @internal */
++export function getLinkingURLForSubscription(): Promise<string | null> | undefined {
++  return startLinkingSubscription();
++}
++
++/** @internal */
++export function subscribeToLinkingURLs(handler: URLListener): { remove(): void } | undefined {
++  const initial = startLinkingSubscription();
++  if (!initial) {
++    return undefined;
++  }
++  let ready = false;
++  let removed = false;
++  const drain = () => {
++    if (ready && !removed) {
++      for (const url of ExpoLinking.takePendingLinkingURLs!()) {
++        handler({ url });
++      }
++    }
++  };
++  const subscription = ExpoLinking.addListener('onBufferedURLReceived', drain);
++  initial.then(
++    () => {
++      ready = true;
++      drain();
++    },
++    () => {}
++  );
++  return {
++    remove() {
++      if (removed) {
++        return;
++      }
++      removed = true;
++      subscription.remove();
++      linkingSubscription = undefined;
++      if (ready) {
++        ExpoLinking.stopLinkingSubscription!();
++      } else {
++        // If registration is removed before the main-actor snapshot finishes, stop
++        // it before a subsequent subscriber can start a new native session.
++        const teardown = initial.then(
++          () => ExpoLinking.stopLinkingSubscription!(),
++          () => {}
++        );
++        linkingSubscriptionTeardown = teardown;
++        teardown.then(() => {
++          if (linkingSubscriptionTeardown === teardown) {
++            linkingSubscriptionTeardown = undefined;
++          }
++        });
++      }
++    },
++  };
++}
++
+ /**
+  * Clears the cached initial URL used to launch the app, subsequent
+  * calls to [`getLinkingURL()`] return `null` until a new deep link is received.
